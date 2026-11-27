@@ -106,7 +106,7 @@ import {
   prettyDate,
   programDays,
   recalculatePhase2Progression,
-  resolvedSessionScheduleDates,
+  sessionCalendarDates,
   recordPlanChange,
   resolveExerciseVariant,
   roundLoad,
@@ -738,7 +738,7 @@ export function ProgressView({
   const [openedAt] = useState(() => Date.now());
   const profile = data.profile!;
   const sessions = useMemo(() => activeSessions(data), [data]);
-  const sessionScheduleDates = useMemo(() => resolvedSessionScheduleDates(data), [data]);
+  const sessionScheduleDates = useMemo(() => sessionCalendarDates(data), [data]);
   const deletedSessions = useMemo(() => data.sessions.filter((session) => session.deletedAt).sort((a, b) => (b.deletedAt ?? "").localeCompare(a.deletedAt ?? "")), [data.sessions]);
   const weighIns = useMemo(() => activeWeighIns(data), [data]);
   const trend = useMemo(() => weightTrend(data, profile.unit), [data, profile.unit]);
@@ -912,7 +912,7 @@ export function ProgressView({
     if (absence?.resolution === "trained-elsewhere") return "external" as const;
     if (absence?.resolution === "skip") return "skipped" as const;
     if (absence?.resolution === "pause") return "paused" as const;
-    const report = buildDailyReport(data, date);
+    const report = buildDailyReport(data, date, calendarToday);
     return report.status;
   };
   const quickPeriodKeys = reportGroups.slice(0, 4).map(([key]) => key);
@@ -1057,7 +1057,7 @@ export function ProgressView({
                   const exercise = storedExercise(session, exerciseKeyValue);
                   return exercise ? [[loadProfileId(exercise), exercise.name] as const] : [];
                 }))).entries()];
-                const dailyReport = range === "day" ? buildDailyReport(data, key) : null;
+                const dailyReport = range === "day" ? buildDailyReport(data, key, calendarToday) : null;
                 const periodReports = range === "day"
                   ? []
                   : [...new Set(sessions.map((session) => sessionScheduleDates.get(session.id) ?? session.date))].map((date) => buildDailyReport(data, date));
@@ -1419,7 +1419,7 @@ function SettingsView({
   };
 
   const exportCsv = () => {
-    const scheduleDates = resolvedSessionScheduleDates(data);
+    const scheduleDates = sessionCalendarDates(data);
     const rows: Array<Array<string | number>> = [["workout_date", "performed_date", "program", "program_week", "session", "exercise", "set", "weight", "unit", "reps", "rir"]];
     activeSessions(data).forEach((session) => {
       Object.entries(session.entries).forEach(([key, entries]) => {
@@ -2132,7 +2132,7 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
 
   const activeProgram = PROGRAMS[data.program.activeId];
   const profile = data.profile;
-  const resolvedScheduleDates = useMemo(() => resolvedSessionScheduleDates(data), [data]);
+  const resolvedScheduleDates = useMemo(() => sessionCalendarDates(data), [data]);
   const checkInDate = today();
   const missedTraining = useMemo(() => detectMissedTraining(data, checkInDate), [data, checkInDate]);
   const returnContext = useMemo(() => returnCheckInContext(data, checkInDate), [data, checkInDate]);

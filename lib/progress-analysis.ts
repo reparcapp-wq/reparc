@@ -1,6 +1,6 @@
 import {
   activeSessions, activeWeighIns, comparableExerciseHistory, convertWeight, currentSessionRecords, exerciseFromKey,
-  isFilledSet, isValidDateOnly, loadProfileId, numeric, resolvedSessionScheduleDates,
+  isFilledSet, isValidDateOnly, loadProfileId, numeric, sessionCalendarDates,
   sbsPrescription, type Exercise, type Session, type SetEntry, type TrainingData,
 } from "./training";
 import { buildScheduleAdherence } from "./daily-report";
@@ -201,7 +201,7 @@ export function buildProgressAnalysis(data: TrainingData, period: ReviewPeriod, 
   const { start, end } = reviewBounds(period, anchor);
   const through = end < asOf ? end : asOf;
   const cleaned: TrainingData = { ...data, sessions: reviewSessions(data, asOf), exerciseRecovery: data.exerciseRecovery.filter((check) => check.createdAt.slice(0, 10) <= asOf && check.updatedAt.slice(0, 10) <= asOf) };
-  const scheduleDates = resolvedSessionScheduleDates(cleaned);
+  const scheduleDates = sessionCalendarDates(cleaned);
   const filed = cleaned.sessions.filter((session) => { const date = scheduleDates.get(session.id) ?? session.scheduledDate ?? session.date; return date >= start && date <= through; });
   const filedIds = new Set(filed.map((session) => session.id));
   const all = occurrences(cleaned); const selected = all.filter((item) => filedIds.has(item.session.id));

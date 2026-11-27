@@ -1345,6 +1345,16 @@ export const resolvedSessionScheduleDates = (data: TrainingData) => {
   return resolved;
 };
 
+/** Filing/resume dates include unfinished explicit make-ups without fulfilling a scheduled day. */
+export const sessionCalendarDates = (data: TrainingData) => {
+  const dates = resolvedSessionScheduleDates(data);
+  for (const session of activeSessions(data)) {
+    if (!dates.has(session.id)) dates.set(session.id,
+      isValidDateOnly(session.scheduledDate) && session.scheduledDate! <= session.date ? session.scheduledDate! : session.date);
+  }
+  return dates;
+};
+
 /** Choose the oldest unresolved scheduled slot since the last earlier workout. */
 export const nextSessionScheduledDate = (data: TrainingData, actualDate: string) => {
   const completed = activeSessions(data)

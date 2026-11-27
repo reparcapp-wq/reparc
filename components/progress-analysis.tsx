@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, CircleHelp } from "lucide-react";
 import { buildProgressAnalysis, REVIEW_CONFIDENCE, REVIEW_RULES, REVIEW_STATUS, reviewBounds, shiftReviewDate, type ProgressAnalysis, type ReviewPeriod, type ReviewStatus } from "@/lib/progress-analysis";
-import { isoDate, isValidDateOnly, prettyDate, resolvedSessionScheduleDates, type TrainingData } from "@/lib/training";
+import { isoDate, isValidDateOnly, prettyDate, sessionCalendarDates, type TrainingData } from "@/lib/training";
 import { MUSCLE_LABELS } from "@/lib/muscle-volume";
 import type { Muscle } from "@/lib/exercise-metadata";
 import { MuscleAnatomy } from "@/components/muscle-anatomy";
@@ -70,7 +70,7 @@ export function ProgressAnalysisView({ data, onClose, onTrain, onGuide, initialD
   const workout = review.workouts.find((w) => w.id === selectedWorkout) ?? review.workouts[0];
   const muscle = review.muscles.find((m) => m.muscle === selectedMuscle)!;
   const unit = data.profile?.unit ?? "kg";
-  const scheduleDates = useMemo(() => resolvedSessionScheduleDates(data), [data]);
+  const scheduleDates = useMemo(() => sessionCalendarDates(data), [data]);
   const archive = [...new Set(data.sessions.filter((s) => !s.deletedAt && isValidDateOnly(scheduleDates.get(s.id) ?? s.date) && s.date <= asOf).map((s) => reviewBounds(period, scheduleDates.get(s.id) ?? s.date).start))].sort().reverse();
   const isCurrent = review.start === reviewBounds(period, asOf).start;
   const changePeriod = (value: ReviewPeriod) => { setPeriod(value); };

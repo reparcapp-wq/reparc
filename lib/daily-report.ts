@@ -9,9 +9,11 @@ import {
   exerciseFromKey,
   isFilledSet,
   isScheduledTrainingDate,
+  isoDate,
   loadProfileId,
   numeric,
   resolvedSessionScheduleDates,
+  sessionCalendarDates,
   sessionPlannedSets,
   sessionCompletedPlannedSets,
   sessionCountsAsCompletedDay,
@@ -32,7 +34,7 @@ export type ScheduleAdherence = {
   plannedBreakDays: number;
 };
 
-export function buildScheduleAdherence(data: TrainingData, startDate: string, endDate: string, asOfDate = new Date().toISOString().slice(0, 10)): ScheduleAdherence {
+export function buildScheduleAdherence(data: TrainingData, startDate: string, endDate: string, asOfDate = isoDate()): ScheduleAdherence {
   const empty = { movedSessions: 0, skippedSessions: 0, sorenessRecoverySessions: 0, externalSessions: 0, plannedBreakDays: 0 };
   if (!data.profile || startDate > endDate) return { available: false, expectedSessions: 0, completedSessions: 0, loggedSessions: 0, adherencePercent: null, ...empty };
   const effectiveEnd = endDate < asOfDate ? endDate : asOfDate;
@@ -85,7 +87,7 @@ export function buildScheduleAdherence(data: TrainingData, startDate: string, en
   };
 }
 
-export type DailyReportStatus = "completed" | "adjusted" | "partial" | "recovery" | "missed" | "moved";
+export type DailyReportStatus = "completed" | "adjusted" | "partial" | "recovery" | "missed" | "moved" | "planned" | "upcoming";
 
 export type DailyExerciseReport = {
   key: string;
@@ -135,10 +137,10 @@ const plannedSetsFor = (data: TrainingData, session: Session) => {
   return sessionPlannedSets(session, data);
 };
 
-export function buildDailyReport(data: TrainingData, date: string): DailyReport {
+export function buildDailyReport(data: TrainingData, date: string, asOfDate = isoDate()): DailyReport {
   const profile = data.profile!;
   const allSessions = activeSessions(data);
-  const scheduleDates = resolvedSessionScheduleDates(data);
+  const scheduleDates = sessionCalendarDates(data);
   // Reports are filed under the calendar slot the workout fulfilled. The
   // actual performance date remains on the session for audit/recovery logic.
   const sessions = allSessions.filter((session) => (scheduleDates.get(session.id) ?? session.date) === date);
@@ -225,7 +227,9 @@ export function buildDailyReport(data: TrainingData, date: string): DailyReport 
   const possiblePerformanceImprovements = performanceImprovements;
   const establishedPerformanceImprovements = establishedImprovementIds.size;
   const status: DailyReportStatus = !sessions.length
-    ? sorenessRecovery ? "recovery" : isScheduledTrainingDate(data, date) ? "missed" : "recovery"
+    ? sorenessRecovery ? "recovery" : isScheduledTrainingDate(data, date)
+      ? date > asOfDate ? "upcoming" : date === asOfDate ? "planned" : "missed"
+      : "recovery"
     : completionPercent >= 100 ? "completed" : completionPercent >= 70 ? "adjusted" : "partial";
   const confidence: AdjustmentConfidence = completionPercent >= 100 && rirCoveragePercent >= 60
     ? "high"
@@ -234,12 +238,12 @@ export function buildDailyReport(data: TrainingData, date: string): DailyReport 
       : "low";
   const performedLaterLabel = performedOnDates.map((value) => new Date(`${value}T12:00:00`).toLocaleDateString(undefined, { month: "short", day: "numeric" })).join(" and ");
   const label = performedOnDates.length
-    ? `Completed on ${performedLaterLabel}`
-    : sessions.length > 1 ? `${sessions.length} workouts recorded` : status === "completed" ? "Completed as planned" : status === "adjusted" ? "Productively adjusted" : status === "partial" ? "Partial session" : status === "missed" ? "Scheduled workout not recorded" : sorenessRecovery ? "Soreness recovery recorded" : "Recovery day";
+    ? `${status === "completed" ? "Completed" : "Partially recorded"} on ${performedLaterLabel}`
+    : sessions.length > 1 ? `${sessions.length} workouts recorded` : status === "completed" ? "Completed as planned" : status === "adjusted" ? "Productively adjusted" : status === "partial" ? "Partial session" : status === "planned" ? "Planned today" : status === "upcoming" ? "Upcoming workout" : status === "missed" ? "Scheduled workout not recorded" : sorenessRecovery ? "Soreness recovery recorded" : "Recovery day";
   const headline = !sessions.length
-    ? status === "missed" ? "A scheduled workout was not recorded." : sorenessRecovery ? "This planned workout was skipped for recovery." : "No workout was recorded."
+    ? status === "planned" ? "Today’s workout has not been logged yet." : status === "upcoming" ? "This workout is scheduled for a future date." : status === "missed" ? "A scheduled workout was not recorded." : sorenessRecovery ? "This planned workout was skipped for recovery." : "No workout was recorded."
     : sessions.length > 1
-      ? `${sessions.length} separate workouts were completed on this date.`
+      ? `${sessions.length} separate workouts were recorded for this date.${completionPercent < 100 ? " Some planned sets are still unrecorded." : " All planned sets were recorded."}`
     : establishedPerformanceImprovements > 0
       ? `${establishedPerformanceImprovements} exercise${establishedPerformanceImprovements === 1 ? "" : "s"} repeated a higher first-set load–rep score at the same reported effort. This is not measured strength gain.`
       : possiblePerformanceImprovements > 0
@@ -248,7 +252,9 @@ export function buildDailyReport(data: TrainingData, date: string): DailyReport 
         ? "The planned work was completed. Open progress analysis to review comparable exercise results."
         : "Today adds useful history, but the incomplete workout is not enough to support an increase.";
   const summary = !sessions.length
-    ? status === "missed"
+    ? status === "planned" || status === "upcoming"
+      ? "Your report will appear after you save a workout. This day is not marked missed."
+      : status === "missed"
       ? "This date was on your saved training schedule. Record time away or a workout performed elsewhere to keep adherence context accurate."
       : sorenessRecovery
         ? "You recorded movement-limiting soreness. No performance was invented; the scheduled session remains visible in adherence context and the next session uses conservative return mode."
