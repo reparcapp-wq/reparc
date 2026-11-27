@@ -52,7 +52,7 @@ export function cloudSyncAction({ visible, announce, activeForm, pending, issue 
 }): "none" | "upload" | "refresh" {
   if (!visible) return "none";
   if (!announce && pending && issue && !["background", "network", "server", "conflict"].includes(issue.kind)) return "none";
-  if (activeForm && pending) return "upload";
+  if (pending) return "upload";
   if (activeForm && !announce) return "none";
   return "refresh";
 }

@@ -24,14 +24,26 @@ export async function splitArchive(data: unknown) {
   if (part) chunks.push({ id: await archiveDigest(part), text: part });
   return { chunks, manifest: { format: "reparc-chunks-v1", chunks: chunks.map((item) => item.id), bytes } as ArchiveManifest };
 }
+// Limit simultaneous requests and drain the current batch before retrying.
+export async function mapArchiveChunks<T, R>(chunks: readonly T[], transfer: (chunk: T) => Promise<R>) {
+  const results: R[] = [];
+  for (let offset = 0; offset < chunks.length; offset += 4) {
+    const batch = await Promise.allSettled(chunks.slice(offset, offset + 4).map(transfer));
+    for (const outcome of batch) {
+      if (outcome.status === "rejected") throw outcome.reason;
+      results.push(outcome.value);
+    }
+  }
+  return results;
+}
+
 export async function joinArchive(manifest: ArchiveManifest, read: (id: string) => Promise<string>) {
   if (!validArchive(manifest)) throw new Error("Invalid archive manifest");
-  const parts: string[] = [];
-  for (const id of manifest.chunks) {
+  const parts = await mapArchiveChunks(manifest.chunks, async (id) => {
     const part = await read(id);
     if (await archiveDigest(part) !== id) throw new Error("Archive verification failed");
-    parts.push(part);
-  }
+    return part;
+  });
   const text = parts.join("");
   if (new TextEncoder().encode(text).byteLength !== manifest.bytes) throw new Error("Incomplete archive");
   return JSON.parse(text) as unknown;

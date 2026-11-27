@@ -42,6 +42,80 @@ const data = () => ({ ...training.emptyData(), weighIns: [{ id: "synthetic-weigh
 const json = (body, code = 200, headers = {}) => new Response(JSON.stringify(body), { status: code, headers: { "Content-Type": "application/json", ...headers } });
 const local = (identity) => JSON.parse(values.get(`training-sync-meta-v1:${training.slugify(identity)}`));
 
+test("local save and a second edit complete while cloud acknowledgement is outstanding", async () => {
+  const identity = id();
+  let release;
+  let started;
+  const cloudBlocked = new Promise(resolve => { release = resolve; });
+  const requestStarted = new Promise(resolve => { started = resolve; });
+  let revision = 0;
+  globalThis.fetch = async (_url, init) => {
+    started();
+    await cloudBlocked;
+    return json({ data: JSON.parse(init.body).data, revision: ++revision });
+  };
+  assert.equal((await storage.queueTrainingData(identity, data())).pending, true);
+  assert.equal(revision, 0);
+  const syncing = storage.syncTrainingData(identity);
+  await requestStarted;
+  try {
+    const changed = data();
+    changed.weighIns[0].weight = 74;
+    assert.equal((await storage.queueTrainingData(identity, changed)).saved, true);
+    assert.equal(local(identity).data.weighIns[0].weight, 74);
+    assert.equal(local(identity).dirty, true);
+  } finally {
+    release();
+    await syncing;
+  }
+  assert.equal(local(identity).dirty, false);
+  assert.equal(local(identity).data.weighIns[0].weight, 74);
+  assert.equal(revision, 2);
+});
+
+test("large saves transfer archive pieces in bounded batches before committing, and unchanged reads skip the archive", async () => {
+  const identity = id();
+  const history = data();
+  const at = "2026-10-21T03:00:00Z";
+  history.sessions = [{ id: "s", date: "2026-10-21", dayId: "UA", unit: "kg", entries: { ua1: [{w:"20",r:"10",rir:"3"}] }, createdAt: at, updatedAt: at }];
+  history.sessionRevisions = Array.from({ length: 12 }, (_, index) => ({
+    id: String(index), sessionId: "s", action: "edited", at, note: String(index).repeat(120_000), previous: history.sessions[0],
+  }));
+  const chunks = new Map();
+  let inFlight = 0, peak = 0, reads = 0, committed;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/chunks")) {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      const piece = JSON.parse(init.body);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      inFlight--;
+      chunks.set(piece.id, piece.text);
+      return json({ saved: true });
+    }
+    if (init.method === "PUT") {
+      committed = JSON.parse(init.body).archive;
+      assert.equal(inFlight, 0, "Do not commit an incomplete upload");
+      assert.ok(committed.chunks.length >= 12);
+      assert.ok(committed.chunks.every(digest => chunks.has(digest)));
+      return json({ archive: committed, revision: 1 });
+    }
+    reads++;
+    assert.equal(new Headers(init.headers).get("x-reparc-known-revision"), "1");
+    return new Response(null, { status: 304 });
+  };
+  assert.equal((await storage.queueTrainingData(identity, history)).saved, true);
+  const synced = await storage.syncTrainingData(identity);
+  assert.equal(synced.synced, true);
+  assert.equal(peak, 4);
+  assert.deepEqual(synced.data.sessionRevisions.map(r => r.id), history.sessionRevisions.map(r => r.id));
+  const refreshed = await storage.loadTrainingData(identity);
+  assert.equal(reads, 1);
+  assert.equal(refreshed.pending, false);
+  assert.equal(refreshed.cloudAvailable, true);
+  assert.equal(refreshed.data.sessionRevisions.length, 12);
+});
+
 test("a stale browser offline flag does not block a real successful upload or download", async () => {
   navigator.onLine = false;
   const identity = id();
@@ -177,7 +251,7 @@ test("pending UI does not claim an offline connection or invent a count", async 
   assert.match(source, /label: "Sync pending"/);
   assert.match(source, /Cloud sync needs attention/);
   assert.doesNotMatch(source, /Saved offline · 1 change pending|Still offline/);
-  assert.match(source, /setSyncIssue\(result.issue\)/);
+  assert.match(source, /await queueTrainingData\(account.id, next, mode\)/);
   assert.match(source, /setSyncIssue\(loaded.issue\)/);
 });
 
@@ -347,7 +421,8 @@ test("foreground retries upload an active workout queue without refreshing its p
   assert.equal(status.cloudSyncAction(base),"upload");
   assert.equal(status.cloudSyncAction({...base,visible:false}),"none");
   assert.equal(status.cloudSyncAction({...base,pending:false}),"none");
-  assert.equal(status.cloudSyncAction({...base,activeForm:false}),"refresh");
+  assert.equal(status.cloudSyncAction({...base,activeForm:false}),"upload");
+  assert.equal(status.cloudSyncAction({...base,pending:false,activeForm:false}),"refresh");
   for(const kind of ["auth","blocked","validation","rate-limit","update","archive"]){
     assert.equal(status.cloudSyncAction({...base,issue:{kind,message:"requires attention"}}),"none");
     assert.equal(status.cloudSyncAction({...base,announce:true,issue:{kind,message:"requires attention"}}),"upload");

@@ -17,7 +17,7 @@ import {
 } from "@/lib/offline-store";
 import { normalizeTrainingData, slugify, type TrainingData } from "@/lib/training";
 import { reconcileTrainingData } from "@/lib/sync-merge";
-import { joinArchive, splitArchive, validArchive } from "@/lib/cloud-archive";
+import { joinArchive, mapArchiveChunks, splitArchive, validArchive } from "@/lib/cloud-archive";
 import { CloudSyncError, cloudResponseError, syncIssueFromError, type CloudSyncIssue } from "@/lib/cloud-sync-status";
 
 const CURRENT_KEY = "training-app-v5";
@@ -54,7 +54,7 @@ export type TrainingLoadResult = {
 };
 
 type RemoteResult =
-  | { available: true; data: TrainingData | null; revision: number }
+  | { available: true; data: TrainingData | null; revision: number; unchanged?: boolean }
   | { available: false; data: null; revision: number; issue: CloudSyncIssue };
 
 const activeSyncs = new Map<string, Promise<TrainingSyncResult>>();
@@ -397,11 +397,14 @@ async function hydrateCloudPayload(payload: { data?: unknown; archive?: unknown;
   return payload.data ? normalizeTrainingData(payload.data, payload.updatedAt) : null;
 }
 
-async function readRemote(): Promise<RemoteResult> {
+async function readRemote(knownRevision?: number): Promise<RemoteResult> {
   try {
-    const response = await timedFetch("/api/training", { cache: "no-store", headers: { "x-reparc-history": "11" } });
+    const headers = new Headers({ "x-reparc-history": "11" });
+    if (knownRevision) headers.set("x-reparc-known-revision", String(knownRevision));
+    const response = await timedFetch("/api/training", { cache: "no-store", headers });
     if (response.status === 401) window.dispatchEvent(new Event("my-progress-auth-required"));
     if (response.status === 404) return { available: true, data: null, revision: 0 };
+    if (response.status === 304 && knownRevision) return { available: true, data: null, revision: knownRevision, unchanged: true };
     if (!response.ok) throw await cloudResponseError(response);
     const payload = await readCloudPayload(response);
     return { available: true, data: await hydrateCloudPayload(payload), revision: Math.max(0, Math.trunc(Number(payload.revision) || 0)) };
@@ -414,11 +417,11 @@ async function uploadProfile(data: TrainingData, mode: SyncMode, baseRevision = 
   const useArchive = new TextEncoder().encode(JSON.stringify(data)).byteLength > 600_000;
   const prepared = useArchive ? await splitArchive(data) : null;
   if (prepared) {
-    for (const chunk of prepared.chunks) {
+    await mapArchiveChunks([...new Map(prepared.chunks.map(chunk => [chunk.id, chunk])).values()], async (chunk) => {
       const staged = await timedFetch("/api/training/chunks", { method: "PUT", headers: { "Content-Type": "application/json", "x-reparc-request": "1" }, body: JSON.stringify(chunk) });
       if (staged.status === 401) window.dispatchEvent(new Event("my-progress-auth-required"));
       if (!staged.ok) throw await cloudResponseError(staged);
-    }
+    });
   }
   const response = await timedFetch("/api/training", {
     method: "PUT",
@@ -452,7 +455,12 @@ async function runSync(identity: string, deferPlanChanges = false): Promise<Trai
     try {
       const remote = await uploadProfile(latest.data, latest.syncMode ?? "merge", latest.serverRevision ?? 0);
       if (remote.conflict) {
-        if (deferPlanChanges && ["program", "profile", "swaps"].some(field => JSON.stringify(latest!.data[field as "program" | "profile" | "swaps"]) !== JSON.stringify(remote.data[field as "program" | "profile" | "swaps"]))) {
+        const { data, baseData } = latest;
+        const remotePlanChanged = (["program", "profile", "swaps"] as const).some(field => {
+          const cloud = JSON.stringify(remote.data[field]);
+          return cloud !== JSON.stringify(data[field]) && (!baseData || cloud !== JSON.stringify(baseData[field]));
+        });
+        if (deferPlanChanges && remotePlanChanged) {
           return { data: latest.data, saved: true, synced: false, pending: true, lastSyncedAt: latest.lastSyncedAt, issue: { kind: "conflict", message: "Another device changed your training setup. Your changes are saved here. Finish or close this workout before refreshing the cloud plan." } };
         }
         const merged = reconcileTrainingData(latest.data, remote.data, latest.baseData);
@@ -488,8 +496,12 @@ export async function syncTrainingData(identity: string, deferPlanChanges = fals
 export async function loadTrainingData(identity: string, legacyName?: string): Promise<TrainingLoadResult> {
   void requestPersistentStorage();
   const local = await readLocalRecord(identity, legacyName);
-  const remote = await readRemote();
+  const remote = await readRemote(local?.dirty ? undefined : local?.serverRevision);
   if (!remote.available) return { data: local?.data ?? null, cloudAvailable: false, pending: local?.dirty ?? false, lastSyncedAt: local?.lastSyncedAt, issue: remote.issue };
+  if (remote.unchanged) {
+    const latest = await readLocalRecord(identity, legacyName);
+    return { data: latest?.data ?? null, cloudAvailable: Boolean(latest && !latest.dirty), pending: latest?.dirty ?? false, lastSyncedAt: latest?.lastSyncedAt };
+  }
   if (!local && !remote.data) return { data: null, cloudAvailable: true, pending: false, lastSyncedAt: undefined };
   if (!local && remote.data) {
     const record = await storeMergedRecord(identity, remote.data, { dirty: false, lastSyncedAt: new Date().toISOString(), serverRevision: remote.revision, expectedRevision: 0 });
@@ -505,9 +517,14 @@ export async function loadTrainingData(identity: string, legacyName?: string): P
   return { data: result.data, cloudAvailable: result.synced, pending: result.pending, lastSyncedAt: result.lastSyncedAt, issue: result.issue };
 }
 
-async function saveWithMode(identity: string, data: TrainingData, mode: SyncMode): Promise<TrainingSyncResult> {
+export async function queueTrainingData(identity: string, data: TrainingData, mode: SyncMode = "merge"): Promise<TrainingSyncResult> {
   const local = await writePendingRecord(identity, data, mode);
-  if (!local.saved) return { data, saved: false, synced: false, pending: false };
+  return { data: local.record.data, saved: local.saved, synced: false, pending: local.saved, lastSyncedAt: local.record.lastSyncedAt };
+}
+
+async function saveWithMode(identity: string, data: TrainingData, mode: SyncMode): Promise<TrainingSyncResult> {
+  const local = await queueTrainingData(identity, data, mode);
+  if (!local.saved) return local;
   const result = await syncTrainingData(identity);
   return { ...result, saved: true };
 }

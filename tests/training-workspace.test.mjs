@@ -84,9 +84,9 @@ test("collapsed swap retains the full exercise title and fixed-lift lock", async
 test("training notice closure is independent of readiness and load persistence waits for success", async () => {
   const app = await readFile(new URL("../components/training-app.tsx", import.meta.url), "utf8");
   assert.match(app, /open=\{noticesOpen && view === "train"\} onOpenChange=\{setNoticesOpen\}/);
-  assert.match(app, /if \(optimistic \|\| result.saved\) setData\(result.data\)/);
-  assert.match(app, /"Equipment weights saved", "merge", false/);
-  assert.match(app, /onEquipmentUpdate=\{\(next, message\) => persist\(next, message, "merge", false\)\}/);
+  assert.match(app, /const result = await queueTrainingData\(account.id, next, mode\);\s+if \(!result.saved\) \{[^}]+return false;\s+\}[\s\S]+?setData\(result.data\)/);
+  assert.match(app, /return persist\([^\n]+"Equipment weights saved"\)/);
+  assert.match(app, /onEquipmentUpdate=\{\(next, message\) => persist\(next, message\)\}/);
   assert.match(app, /opener\?\.isConnected/);
   assert.match(app, /role="alert" className="train-safety/);
   assert.doesNotMatch(app, /one fewer accessory set, two to three RIR/);

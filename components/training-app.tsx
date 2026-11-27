@@ -153,8 +153,7 @@ import {
   loadTrainingData,
   syncTrainingData,
   rememberName,
-  saveTrainingData,
-  replaceTrainingData,
+  queueTrainingData,
   saveDrafts,
   savedName,
 } from "@/lib/training-storage";
@@ -165,7 +164,7 @@ import { cloudSyncAction, syncIssueFromError, type CloudSyncIssue } from "@/lib/
 import { MakeupWorkoutNotice } from "@/components/makeup-workout-notice";
 
 type Stage = "loading" | "name" | "profile" | "consent" | "improvement" | "app";
-type SyncState = "loading" | "saving" | "synced" | "pending" | "local";
+type SyncState = "loading" | "syncing" | "synced" | "pending" | "local";
 type View = "train" | "progress" | "analysis" | "settings" | "guide";
 type RestTimer = {
   exerciseId: string;
@@ -283,15 +282,15 @@ function SyncBadge({ state, lastSyncedAt, onSync }: { state: SyncState; lastSync
   const syncedTime = lastSyncedAt ? new Date(lastSyncedAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : "";
   const content = {
     loading: { label: "Loading", icon: RefreshCw, className: "text-stone-400" },
-    saving: { label: "Saving", icon: RefreshCw, className: "text-amber-300" },
+    syncing: { label: "Syncing…", icon: RefreshCw, className: "text-amber-300" },
     synced: { label: syncedTime ? `Cloud saved · ${syncedTime}` : "Cloud saved", icon: Cloud, className: "text-emerald-300" },
     pending: { label: "Sync pending", icon: CloudOff, className: "text-amber-300" },
     local: { label: "Saved on device", icon: CloudOff, className: "text-stone-400" },
   }[state];
   const Icon = content.icon;
   return (
-    <button type="button" data-sync-state={state} onClick={onSync} disabled={!onSync || state === "saving" || state === "loading"} className={`sync-badge inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-300 disabled:cursor-default ${content.className}`} aria-live="polite" aria-label={`${content.label}. ${onSync ? "Activate to sync now." : ""}`} title={onSync ? "Sync now" : undefined}>
-      <Icon className={`size-3.5 shrink-0 ${state === "saving" || state === "loading" ? "animate-spin" : ""}`} />
+    <button type="button" data-sync-state={state} onClick={onSync} disabled={!onSync || state === "syncing" || state === "loading"} className={`sync-badge inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-300 disabled:cursor-default ${content.className}`} aria-live="polite" aria-label={`${content.label}. ${onSync && state !== "syncing" && state !== "loading" ? "Activate to sync now." : ""}`} title={onSync ? "Sync now" : undefined}>
+      <Icon className={`size-3.5 shrink-0 ${state === "syncing" || state === "loading" ? "animate-spin" : ""}`} />
       <span>{content.label}</span>
     </button>
   );
@@ -1687,6 +1686,7 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
   const [draftPlans, setDraftPlans] = useState<Record<string, { snapshot: SessionPlanSnapshot; exposures: Record<string, ExerciseExposureSnapshot>; recommendationVersion?: string }>>({});
   const [openSwap, setOpenSwap] = useState<string | null>(null);
   const [syncState, setSyncState] = useState<SyncState>("loading");
+  const [cloudSyncing, setCloudSyncing] = useState(false);
   const [syncIssue, setSyncIssue] = useState<CloudSyncIssue | undefined>();
   const [lastSyncedAt, setLastSyncedAt] = useState<string | undefined>();
   const [notice, setNotice] = useState("");
@@ -1966,9 +1966,9 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
     if (action === "none") return;
     const ticket = syncGate.current.beginRead();
     if (ticket === null) return;
-    if (announce) setSyncState("saving");
+    setCloudSyncing(true);
     try {
-      const uploaded = action === "upload" ? await syncTrainingData(account.id, true) : null;
+      const uploaded = action === "upload" ? await syncTrainingData(account.id, Boolean(sessionStartedAt || editingSessionId)) : null;
       const loaded = uploaded ? { ...uploaded, cloudAvailable: uploaded.synced } : await loadTrainingData(account.id, name);
       if (!syncGate.current.acceptsRead(ticket)) return;
       if (loaded.data) setData(loaded.data);
@@ -1978,12 +1978,13 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
       if (announce) setNotice(loaded.issue ? `Cloud sync not complete. ${loaded.issue.message}` : loaded.pending ? "Your latest changes are saved on this device and waiting to sync" : loaded.cloudAvailable ? "Your changes are cloud saved" : "Cloud is unavailable — your data remains on this device");
     } catch (error) {
       if (!syncGate.current.acceptsRead(ticket)) return;
-      setSyncState("pending");
+      setSyncState(syncState === "pending" ? "pending" : "local");
       const issue = syncIssueFromError(error);
       setSyncIssue(issue);
       if (announce) setNotice(issue.message);
     } finally {
       syncGate.current.endRead();
+      setCloudSyncing(false);
     }
   }, [account.id, name, stage, sessionStartedAt, editingSessionId, syncState, syncIssueKind]);
 
@@ -2007,14 +2008,13 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
   }, [attemptCloudSync]);
 
   useEffect(() => {
-    // Covers a foreground event arriving before the interrupted save released
-    // its write lock. Subsequent failures use the regular 60-second retry.
-    if (stage !== "app" || savingChanges || syncState !== "pending") return;
+    // Give consecutive local edits a moment to coalesce into one upload.
+    if (stage !== "app" || savingChanges || cloudSyncing || syncState !== "pending" || (syncIssueKind && syncIssueKind !== "background")) return;
     const retry = window.setTimeout(() => {
       if (document.visibilityState === "visible") void attemptCloudSync();
-    }, 1_500);
+    }, 350);
     return () => window.clearTimeout(retry);
-  }, [stage, savingChanges, syncState, attemptCloudSync]);
+  }, [stage, savingChanges, cloudSyncing, syncState, syncIssueKind, attemptCloudSync]);
 
   useEffect(() => {
     const refreshScheduledDate = () => {
@@ -2039,50 +2039,48 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
     };
   }, [activeDate, data, dayId, editingSessionId, makeupScheduledDate, sessionStartedAt, stage]);
 
-  const persist = async (next: TrainingData, successMessage?: string, mode: RestoreMode = "merge", optimistic = true) => {
+  const persist = async (next: TrainingData, successMessage?: string, mode: RestoreMode = "merge") => {
     if (!syncGate.current.beginWrite()) { setNotice("Your previous change is still saving. Please try again in a moment."); return false; }
     setSavingChanges(true);
     try {
-    const previousUnit = data.profile?.unit;
-    const nextUnit = next.profile?.unit;
-    if (previousUnit && nextUnit && previousUnit !== nextUnit) {
-      setNoticesOpen(false);
-      setDraftPlans((plans) => Object.fromEntries(Object.entries(plans).map(([key, plan]) => [key, { ...plan, exposures: Object.fromEntries(Object.entries(plan.exposures).map(([exerciseKey, exposure]) => [exerciseKey, { ...exposure, suggestedLoad: typeof exposure.suggestedLoad === "number" ? convertWeight(exposure.suggestedLoad, previousUnit, nextUnit) : exposure.suggestedLoad }])) }])));
-      setDrafts((currentDrafts) => Object.fromEntries(
-        Object.entries(currentDrafts).map(([draftDayId, entries]) => [
-          draftDayId,
-          Object.fromEntries(Object.entries(entries).map(([key, sets]) => [
-            key,
-            sets.map((entry) => ({
-              ...entry,
-              w: entry.w === ""
-                ? ""
-                : String(Math.round(convertWeight(numeric(entry.w), previousUnit, nextUnit) * 100) / 100),
-            })),
-          ])),
-        ]),
-      ));
-    }
-    if (data.profile?.gender !== next.profile?.gender || data.profile?.programTrack !== next.profile?.programTrack || data.profile?.goal !== next.profile?.goal || data.profile?.equipment !== next.profile?.equipment || data.program.activeId !== next.program.activeId || data.program.week !== next.program.week || data.program.frequency !== next.program.frequency || data.program.preferredWeekdays.join(",") !== next.program.preferredWeekdays.join(",")) {
-      pendingRestSetsRef.current.clear();
-      setOpenSwap(null);
-      setActiveDate(today());
-      selectScheduledDay(next.program.activeId, next.program.frequency, next.program.preferredWeekdays, next.profile, today(), next);
-    }
-    if (optimistic) setData(next);
-    setSyncState("saving");
-    const result = mode === "replace"
-      ? await replaceTrainingData(account.id, next)
-      : await saveTrainingData(account.id, next);
-    if (optimistic || result.saved) setData(result.data);
-    setLastSyncedAt(result.lastSyncedAt);
-    setSyncIssue(result.issue);
-    setSyncState(result.pending ? "pending" : result.synced ? "synced" : "local");
-    setNotice(result.saved ? result.pending ? `${successMessage ?? "Changes saved"} · queued for cloud sync` : successMessage ?? "Changes saved" : "Could not save. Keep this page open and try again.");
-    return result.saved;
-    } catch (error) {
+      const result = await queueTrainingData(account.id, next, mode);
+      if (!result.saved) {
+        setNotice("Could not save on this device. Keep this page open and try again.");
+        return false;
+      }
+      const previousUnit = data.profile?.unit;
+      const nextUnit = next.profile?.unit;
+      if (previousUnit && nextUnit && previousUnit !== nextUnit) {
+        setNoticesOpen(false);
+        setDraftPlans((plans) => Object.fromEntries(Object.entries(plans).map(([key, plan]) => [key, { ...plan, exposures: Object.fromEntries(Object.entries(plan.exposures).map(([exerciseKey, exposure]) => [exerciseKey, { ...exposure, suggestedLoad: typeof exposure.suggestedLoad === "number" ? convertWeight(exposure.suggestedLoad, previousUnit, nextUnit) : exposure.suggestedLoad }])) }])));
+        setDrafts((currentDrafts) => Object.fromEntries(
+          Object.entries(currentDrafts).map(([draftDayId, entries]) => [
+            draftDayId,
+            Object.fromEntries(Object.entries(entries).map(([key, sets]) => [
+              key,
+              sets.map((entry) => ({
+                ...entry,
+                w: entry.w === ""
+                  ? ""
+                  : String(Math.round(convertWeight(numeric(entry.w), previousUnit, nextUnit) * 100) / 100),
+              })),
+            ])),
+          ]),
+        ));
+      }
+      if (data.profile?.gender !== next.profile?.gender || data.profile?.programTrack !== next.profile?.programTrack || data.profile?.goal !== next.profile?.goal || data.profile?.equipment !== next.profile?.equipment || data.program.activeId !== next.program.activeId || data.program.week !== next.program.week || data.program.frequency !== next.program.frequency || data.program.preferredWeekdays.join(",") !== next.program.preferredWeekdays.join(",")) {
+        pendingRestSetsRef.current.clear();
+        setOpenSwap(null);
+        setActiveDate(today());
+        selectScheduledDay(next.program.activeId, next.program.frequency, next.program.preferredWeekdays, next.profile, today(), next);
+      }
+      setData(result.data);
+      setLastSyncedAt(result.lastSyncedAt);
+      setSyncIssue(undefined);
       setSyncState("pending");
-      setSyncIssue(syncIssueFromError(error));
+      setNotice(successMessage ?? "Changes saved on this device");
+      return true;
+    } catch {
       setNotice("Could not confirm the save. Keep this page open and retry; your entries are still here.");
       return false;
     } finally {
@@ -2146,12 +2144,12 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
   const pauseFromCheckIn = async () => {
     if (data.program.status === "paused") return true;
     const now = new Date().toISOString();
-    return persist(recordPlanChange({ ...data, updatedAt: now, program: { ...data.program, status: "paused", pausedAt: data.program.pausedAt ?? now } }, "pause", now), "Training paused — resume when you are ready", "merge", false);
+    return persist(recordPlanChange({ ...data, updatedAt: now, program: { ...data.program, status: "paused", pausedAt: data.program.pausedAt ?? now } }, "pause", now), "Training paused — resume when you are ready");
   };
   const saveReturnCheckIn = async (answer: ReturnCheckIn) => {
     const now = new Date().toISOString();
     const next = applyReturnCheckIn(data, answer, today(), now, globalThis.crypto.randomUUID());
-    const saved = await persist(next, next.program.status === "paused" ? "Check-in saved — training stays paused" : "Check-in saved — follow your updated workout guidance", "merge", false);
+    const saved = await persist(next, next.program.status === "paused" ? "Check-in saved — training stays paused" : "Check-in saved — follow your updated workout guidance");
     if (saved) {
       if (next.program.returnPlan) setDraftPlans((current) => Object.fromEntries(Object.entries(current).map(([key, draft]) => [key,
         key.split(":")[2] >= today() ? { ...restrictReturnDraft(draft, drafts[key] ?? {}, next.program.returnPlan!), recommendationVersion: RECOMMENDATION_VERSION } : draft,
@@ -2573,7 +2571,7 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
       return false;
     }
     const now = new Date().toISOString();
-    return persist({ ...data, loadProfiles: { ...data.loadProfiles, [key]: { unit: profile.unit, values: normalized, updatedAt: now } }, updatedAt: now }, "Equipment weights saved", "merge", false);
+    return persist({ ...data, loadProfiles: { ...data.loadProfiles, [key]: { unit: profile.unit, values: normalized, updatedAt: now } }, updatedAt: now }, "Equipment weights saved");
   };
 
   const applySwap = async (exercise: Exercise, alternative: string | null) => {
@@ -2590,7 +2588,7 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
     else delete nextSwaps[exercise.id];
     if (workingProgramId === "phase2" && exercise.sbsRole && alternative && !window.confirm("Use this equipment substitute? It uses its own weight history and comfortable rep-range sets. It will not use or update the original lift’s training max, and has no final effort set. This is a modified Phase 2 workout.")) return;
     if (scope === "next") {
-      const saved = await persist({ ...data, swaps: nextSwaps, updatedAt: new Date().toISOString() }, `Next time: ${alternative ?? exercise.name}. This workout is unchanged.`, "merge", false);
+      const saved = await persist({ ...data, swaps: nextSwaps, updatedAt: new Date().toISOString() }, `Next time: ${alternative ?? exercise.name}. This workout is unchanged.`);
       if (saved) setOpenSwap(null);
       return;
     }
@@ -2613,7 +2611,7 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
       if (savedSession) next = swapUnloggedSavedExercise(next, savedSession.id, previousKey, revised, exposures[nextKey], next.updatedAt);
       else if (lockedDraftPlan) updatedDraftPlan = { ...lockedDraftPlan, snapshot: { ...sourcePlan, exercises: sourcePlan.exercises.map(item => item.key === previousKey ? revised : item) }, exposures };
     }
-    const saved = await persist(next, "Exercise changed for this workout and next time", "merge", false);
+    const saved = await persist(next, "Exercise changed for this workout and next time");
     if (!saved) return;
     if (updatedDraftPlan) setDraftPlans(current => ({ ...current, [draftKey]: updatedDraftPlan! }));
     setDrafts((previous) => {
@@ -2922,7 +2920,7 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
         <div className="mx-auto flex max-w-7xl flex-col gap-3 px-4 py-3 sm:px-7 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex items-center justify-between">
             <BrandLockup />
-            <div className="flex items-center gap-1 lg:hidden">{view === "train" && noticeButton}<Button type="button" variant="ghost" size="icon" onClick={() => setView("guide")} aria-label="Open guide" title="Guide" className="size-11 rounded-xl text-stone-400 hover:bg-white/10 hover:text-white"><CircleHelp className="size-5" /></Button><SyncBadge state={syncState} lastSyncedAt={lastSyncedAt} onSync={() => void attemptCloudSync(true)} /></div>
+            <div className="flex items-center gap-1 lg:hidden">{view === "train" && noticeButton}<Button type="button" variant="ghost" size="icon" onClick={() => setView("guide")} aria-label="Open guide" title="Guide" className="size-11 rounded-xl text-stone-400 hover:bg-white/10 hover:text-white"><CircleHelp className="size-5" /></Button><SyncBadge state={cloudSyncing ? "syncing" : syncState} lastSyncedAt={lastSyncedAt} onSync={() => void attemptCloudSync(true)} /></div>
           </div>
           <Tabs value={view === "analysis" ? "progress" : view} onValueChange={(value) => setView(value as View)}>
             <TabsList className="grid h-11 w-full grid-cols-3 gap-1 rounded-none border-0 bg-transparent p-0 shadow-none lg:w-80">
@@ -2931,11 +2929,11 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
               <TabsTrigger value="settings" className="h-11 rounded-xl border border-white/10 bg-white/[0.035] text-[11px] text-stone-400 hover:border-white/20 hover:bg-white/[0.07] hover:text-stone-200 data-[state=active]:bg-amber-300 data-[state=active]:text-[#0b0d0c]"><Settings className="size-3.5" />Setup</TabsTrigger>
             </TabsList>
           </Tabs>
-          <div className="hidden items-center gap-1 lg:flex">{view === "train" && noticeButton}<Button type="button" variant="ghost" onClick={() => setView("guide")} aria-pressed={view === "guide"} className="h-11 rounded-xl px-3 text-xs text-stone-400 hover:bg-white/10 hover:text-white"><CircleHelp className="size-4" />Guide</Button><SyncBadge state={syncState} lastSyncedAt={lastSyncedAt} onSync={() => void attemptCloudSync(true)} /></div>
+          <div className="hidden items-center gap-1 lg:flex">{view === "train" && noticeButton}<Button type="button" variant="ghost" onClick={() => setView("guide")} aria-pressed={view === "guide"} className="h-11 rounded-xl px-3 text-xs text-stone-400 hover:bg-white/10 hover:text-white"><CircleHelp className="size-4" />Guide</Button><SyncBadge state={cloudSyncing ? "syncing" : syncState} lastSyncedAt={lastSyncedAt} onSync={() => void attemptCloudSync(true)} /></div>
         </div>
         {restTimer && <div className="border-t border-white/[0.07] px-4 py-2 sm:px-7"><div ref={restTimerAnchorRef} className="mx-auto max-w-7xl scroll-mt-2"><RestTimerPanel timer={restTimer} remaining={restRemaining} permission={alertPermission} wakeLockState={wakeLockState} compact onClose={closeRestTimer} onAdd={addRestTime} onEnable={() => void enableRestAlerts()} /></div></div>}
       </header>
-      {syncIssue && <div className="mx-auto max-w-7xl px-4 pt-3 sm:px-7"><details className="rounded-xl border border-amber-300/20 bg-amber-300/[0.05] px-3 py-2 text-xs leading-5"><summary className="min-h-7 cursor-pointer font-semibold text-amber-200">{syncIssue.kind === "background" ? "Cloud sync queued" : "Cloud sync needs attention"}{syncState === "pending" ? " · changes saved on this device" : ""}</summary><p className="mt-1 break-words text-stone-300" role="status">{syncIssue.message}</p><Button type="button" variant="ghost" disabled={syncState === "saving" || syncState === "loading"} onClick={() => void attemptCloudSync(true)} className="mt-1 min-h-11 rounded-lg px-2 text-xs text-amber-200">{syncState === "saving" ? "Syncing…" : "Retry sync"}</Button></details></div>}
+      {syncIssue && <div className="mx-auto max-w-7xl px-4 pt-3 sm:px-7"><details className="rounded-xl border border-amber-300/20 bg-amber-300/[0.05] px-3 py-2 text-xs leading-5"><summary className="min-h-7 cursor-pointer font-semibold text-amber-200">{syncIssue.kind === "background" ? "Cloud sync queued" : "Cloud sync needs attention"}{syncState === "pending" ? " · changes saved on this device" : ""}</summary><p className="mt-1 break-words text-stone-300" role="status">{syncIssue.message}</p><Button type="button" variant="ghost" disabled={cloudSyncing || savingChanges || syncState === "loading"} onClick={() => void attemptCloudSync(true)} className="mt-1 min-h-11 rounded-lg px-2 text-xs text-amber-200">{cloudSyncing ? "Syncing…" : "Retry sync"}</Button></details></div>}
       {returnCheckInOpen && <ReturnCheckInPanel data={data} date={today()} onClose={closeReturnCheckIn} onSave={saveReturnCheckIn} onPause={pauseFromCheckIn} />}
       {view === "train" && !editingSession && !makeupScheduledDate && (returnContext.due || data.program.status === "paused") && <div className="mx-auto max-w-7xl px-4 pt-4 sm:px-7"><div className="flex items-center justify-between gap-3 rounded-2xl border border-amber-300/25 bg-amber-300/[0.06] p-4"><div><p className="text-sm font-semibold">{data.program.status === "paused" ? "Ready to return?" : "Before your next workout"}</p><p className="mt-1 text-xs text-stone-400">Tell RepArc whether you stopped lifting or only stopped logging.</p></div><Button type="button" onClick={openReturnCheckIn} className="min-h-11 shrink-0 rounded-xl bg-amber-300 text-[#0b0d0c]">Check in</Button></div></div>}
       <Sheet open={noticesOpen && view === "train"} onOpenChange={setNoticesOpen}>
@@ -3274,8 +3272,8 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
                   <p className="text-sm font-semibold">{currentSession ? "Update today’s session" : "Ready to lock it in?"}</p>
                   <p className="mt-1 text-xs text-stone-500">Your entries stay on screen after saving, so you can correct anything without losing the session.</p>
                 </div>
-                <Button onClick={() => void saveSession()} disabled={syncState === "saving" || data.program.status === "paused" || readiness === "pain" || readiness === "severe-soreness"} className="h-12 min-w-48 rounded-xl bg-amber-300 font-bold text-[#0b0d0c] hover:bg-amber-200">
-                  {syncState === "saving" ? "Saving…" : currentSession ? "Update session" : "Save session"}
+                <Button onClick={() => void saveSession()} disabled={savingChanges || data.program.status === "paused" || readiness === "pain" || readiness === "severe-soreness"} className="h-12 min-w-48 rounded-xl bg-amber-300 font-bold text-[#0b0d0c] hover:bg-amber-200">
+                  {savingChanges ? "Saving…" : currentSession ? "Update session" : "Save session"}
                 </Button>
               </div>
             </>
@@ -3295,7 +3293,7 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
           pwa={pwa}
           onUpdate={persist}
           onResume={openReturnCheckIn}
-          onEquipmentUpdate={(next, message) => persist(next, message, "merge", false)}
+          onEquipmentUpdate={(next, message) => persist(next, message)}
           onRestore={(next, mode) => persist(next, mode === "merge" ? "Backup merged" : "Backup restored", mode)}
           onSignOut={onSignOut}
           onDeleteAccount={onDeleteAccount}
@@ -3313,8 +3311,8 @@ export function TrainingApp({ account, onSignOut, onDeleteAccount, pwa }: { acco
       {view === "train" && day && !showCompletedState && (
         <div className="fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-[#0b0d0c]/95 px-4 pb-[calc(.75rem+env(safe-area-inset-bottom))] pt-3 backdrop-blur-xl lg:hidden">
           {notice && <p className={`motion-notice mb-2 text-center text-xs ${notice.includes("Could not") || notice.includes("at least") ? "text-red-300" : "text-amber-300"}`} role="status">{notice}</p>}
-          <Button onClick={() => void saveSession()} disabled={syncState === "saving" || data.program.status === "paused" || readiness === "pain" || readiness === "severe-soreness"} className="h-[3.25rem] w-full rounded-xl bg-amber-300 font-bold text-[#0b0d0c] hover:bg-amber-200">
-            {syncState === "saving" ? "Saving…" : currentSession ? "Update session" : `Save session · ${completedSets}/${totalSets}`}
+          <Button onClick={() => void saveSession()} disabled={savingChanges || data.program.status === "paused" || readiness === "pain" || readiness === "severe-soreness"} className="h-[3.25rem] w-full rounded-xl bg-amber-300 font-bold text-[#0b0d0c] hover:bg-amber-200">
+            {savingChanges ? "Saving…" : currentSession ? "Update session" : `Save session · ${completedSets}/${totalSets}`}
           </Button>
         </div>
       )}

@@ -52,6 +52,9 @@ export async function GET(request: NextRequest) {
     const row = await readProfile(supabase, user.id);
     if (!row) return finalize(NextResponse.json({ error: "No saved data." }, { status: 404 }));
     if (validArchive((row.value as { archiveManifest?: unknown })?.archiveManifest) && request.headers.get("x-reparc-history") !== "11") return finalize(NextResponse.json({ error: "Update RepArc to read this archived history." }, { status: 426 }));
+    if (row.revision > 0 && request.headers.get("x-reparc-known-revision") === String(row.revision)) {
+      return finalize(new NextResponse(null, { status: 304 }));
+    }
     return finalize(NextResponse.json(responseForRow(row)));
   } catch {
     return NextResponse.json({ error: "Cloud sync is temporarily unavailable." }, { status: 502 });
@@ -66,12 +69,23 @@ export async function PUT(request: NextRequest) {
     const { supabase, finalize, user } = await authenticated(request);
     if (!user) return finalize(NextResponse.json({ error: "Sign in required." }, { status: 401 }));
     const body = rawBody as { data?: unknown; archive?: ArchiveManifest; mode?: unknown; baseRevision?: unknown };
+    if (body.archive !== undefined && !validArchive(body.archive)) return finalize(NextResponse.json({ error: "Invalid history archive." }, { status: 422 }));
+    const baseRevision = Math.max(0, Math.trunc(Number(body.baseRevision) || 0));
+    const existing = await readProfile(supabase, user.id);
+    if (validArchive((existing?.value as { archiveManifest?: unknown })?.archiveManifest) && request.headers.get("x-reparc-history") !== "11") return finalize(NextResponse.json({ error: "Update RepArc before syncing this archived history." }, { status: 426 }));
+    if (existing && existing.revision > 0 && baseRevision !== existing.revision) return finalize(NextResponse.json(responseForRow(existing), { status: 409 }));
     if (body.archive !== undefined) {
-      if (!validArchive(body.archive)) return finalize(NextResponse.json({ error: "Invalid history archive." }, { status: 422 }));
+      const ids = [...new Set(body.archive.chunks)];
+      const contents = new Map<string, string>();
+      for (let offset = 0; offset < ids.length; offset += 8) {
+        const chunks = await supabase.from("training_archive_chunks").select("digest,content").eq("user_id", user.id).in("digest", ids.slice(offset, offset + 8));
+        if (chunks.error) throw chunks.error;
+        for (const chunk of chunks.data) contents.set(chunk.digest, chunk.content);
+      }
       body.data = await joinArchive(body.archive, async (id) => {
-        const chunk = await supabase.from("training_archive_chunks").select("content").eq("user_id", user.id).eq("digest", id).single();
-        if (chunk.error) throw chunk.error;
-        return chunk.data.content;
+        const content = contents.get(id);
+        if (content === undefined) throw new Error("Missing archive chunk");
+        return content;
       });
     }
     if (!body.data || typeof body.data !== "object" || Array.isArray(body.data)) return finalize(NextResponse.json({ error: "Training data is required." }, { status: 400 }));
@@ -80,16 +94,16 @@ export async function PUT(request: NextRequest) {
     const incoming = normalizeTrainingData(body.data);
     if (!body.archive && trainingDataBytes(incoming) > 900_000) return finalize(NextResponse.json({ error: "Use the history archive upload for this record." }, { status: 413 }));
 
-    const baseRevision = Math.max(0, Math.trunc(Number(body.baseRevision) || 0));
-    const existing = await readProfile(supabase, user.id);
-    if (validArchive((existing?.value as { archiveManifest?: unknown })?.archiveManifest) && request.headers.get("x-reparc-history") !== "11") return finalize(NextResponse.json({ error: "Update RepArc before syncing this archived history." }, { status: 426 }));
-    if (existing && existing.revision > 0 && baseRevision !== existing.revision) return finalize(NextResponse.json(responseForRow(existing), { status: 409 }));
     // A matching server revision means the client already reconciled against this
     // exact cloud state. A timestamp merge here would reintroduce clock dominance.
     const next = { ...incoming, updatedAt: new Date().toISOString() };
     if (body.archive) {
       const result = await supabase.rpc("commit_training_archive", { expected_revision: baseRevision, profile_metadata: {}, archive_manifest: body.archive });
-      if (result.error) throw result.error;
+      if (result.error) {
+        const limited = databaseRateLimitResponse(result.error);
+        if (limited) return finalize(limited);
+        throw result.error;
+      }
       const row = result.data?.[0] as ProfileRow & { conflict?: boolean };
       if (!row?.value) throw new Error("Archive commit returned no data");
       if (!row.conflict) await collectImprovement(supabase, user.id, next);
